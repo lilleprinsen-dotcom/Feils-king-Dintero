@@ -218,9 +218,57 @@ function dintero_process_require_authentication( $order, $transaction_id, $pendi
 	Dintero_Checkout_Logger::log( "REDIRECT: The WC order {$order->get_id()} (transaction ID: $transaction_id) will require further authorization from Dintero." );
 }
 
+
+/**
+ * Acquire a short-lived confirmation lock to prevent duplicate first-time processing in concurrent requests.
+ *
+ * @param int    $order_id The WooCommerce order id.
+ * @param string $transaction_id The Dintero transaction id.
+ * @return bool True if lock acquired, false if another process currently holds it.
+ */
+function dintero_acquire_confirmation_lock( $order_id, $transaction_id ) {
+	$lock_key = sprintf( 'dintero_confirm_lock_%s_%s', $order_id, md5( (string) $transaction_id ) );
+	$created  = time();
+	$ttl      = MINUTE_IN_SECONDS * 5;
+
+	// add_option is atomic at database level, making this safe across parallel PHP workers.
+	if ( add_option( $lock_key, $created, '', 'no' ) ) {
+		return true;
+	}
+
+	$existing = (int) get_option( $lock_key, 0 );
+	if ( $existing > 0 && ( $existing + $ttl ) < time() ) {
+		delete_option( $lock_key );
+		return add_option( $lock_key, $created, '', 'no' );
+	}
+
+	return false;
+}
+
+/**
+ * Release a previously acquired confirmation lock.
+ *
+ * @param int    $order_id The WooCommerce order id.
+ * @param string $transaction_id The Dintero transaction id.
+ * @return void
+ */
+function dintero_release_confirmation_lock( $order_id, $transaction_id ) {
+	$lock_key = sprintf( 'dintero_confirm_lock_%s_%s', $order_id, md5( (string) $transaction_id ) );
+	delete_option( $lock_key );
+}
+
 function dintero_process_authorized_order( $order, $settings, $transaction_id ) {
+	$order_id = $order->get_id();
+
+	// Re-fetch a fresh copy before the paid check to reduce stale reads in concurrent requests.
+	$fresh_order = wc_get_order( $order_id );
+	if ( $fresh_order instanceof WC_Order ) {
+		$order = $fresh_order;
+	}
+
 	// If the order was already processed, we don't need to do anything.
 	if ( ! empty( $order->get_date_paid() ) ) {
+		Dintero_Checkout_Logger::log( sprintf( 'CONFIRM: Skipping duplicate authorization processing. Order %s is already paid (transaction ID: %s).', $order_id, $transaction_id ) );
 		return;
 	}
 
@@ -235,6 +283,17 @@ function dintero_process_authorized_order( $order, $settings, $transaction_id ) 
 	// If the default status for authorized orders is not "processing", then set it to that status.
 	$default_status_authorized = $settings['order_status_authorized'] ?? 'processing';
 	if ( 'processing' !== $default_status_authorized ) {
+		// Re-fetch one more time right before first-time side effects.
+		$fresh_order = wc_get_order( $order_id );
+		if ( $fresh_order instanceof WC_Order ) {
+			$order = $fresh_order;
+		}
+
+		if ( ! empty( $order->get_date_paid( 'edit' ) ) ) {
+			Dintero_Checkout_Logger::log( sprintf( 'CONFIRM: Skipping duplicate non-processing confirmation for order %s. date_paid is already set (transaction ID: %s).', $order_id, $transaction_id ) );
+			return;
+		}
+
 		$order->set_transaction_id( $transaction_id );
 		$order->set_status( $default_status_authorized );
 		if ( ! $order->get_date_paid( 'edit' ) ) {
@@ -243,6 +302,17 @@ function dintero_process_authorized_order( $order, $settings, $transaction_id ) 
 		// Save the order to store any changes made to the order.
 		$order->save();
 	} else {
+		// Re-fetch one more time right before payment_complete() to reduce duplicate first-time hooks.
+		$fresh_order = wc_get_order( $order_id );
+		if ( $fresh_order instanceof WC_Order ) {
+			$order = $fresh_order;
+		}
+
+		if ( ! empty( $order->get_date_paid( 'edit' ) ) ) {
+			Dintero_Checkout_Logger::log( sprintf( 'CONFIRM: Skipping duplicate payment_complete for order %s. date_paid is already set (transaction ID: %s).', $order_id, $transaction_id ) );
+			return;
+		}
+
 		// If the status is processing, we can use the built-in payment_complete function to set the status and date paid. This will also save the order.
 		$order->payment_complete( $transaction_id );
 	}
@@ -257,6 +327,11 @@ function dintero_process_authorized_order( $order, $settings, $transaction_id ) 
  */
 function dintero_confirm_order( $order, $transaction_id ) {
 	$order_id = $order->get_id();
+
+	if ( ! dintero_acquire_confirmation_lock( $order_id, $transaction_id ) ) {
+		Dintero_Checkout_Logger::log( sprintf( 'CONFIRM: Skipping concurrent duplicate confirmation for order %s (transaction ID: %s).', $order_id, $transaction_id ) );
+		return;
+	}
 
 	$settings = get_option( 'woocommerce_dintero_checkout_settings' );
 
@@ -279,6 +354,7 @@ function dintero_confirm_order( $order, $transaction_id ) {
 			)
 		);
 		$order->save_meta_data();
+		dintero_release_confirmation_lock( $order_id, $transaction_id );
 		return;
 	}
 
@@ -296,6 +372,7 @@ function dintero_confirm_order( $order, $transaction_id ) {
 	}
 
 	$order->save_meta_data();
+	dintero_release_confirmation_lock( $order_id, $transaction_id );
 }
 
 /**
